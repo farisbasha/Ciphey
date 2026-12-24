@@ -1,0 +1,50 @@
+name: bench
+on:
+  push:
+    branches: ["tmp/bench-*"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: tmp
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git checkout -q "$(cat ../tmp/base)" && git apply ../tmp/current.patch
+        working-directory: src
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src/target
+          key: benchmcp-${{ github.sha }}
+          restore-keys: benchmcp-
+      - run: cargo build --release --locked --features mcp --bin ciphey --bin ciphey-mcp
+        working-directory: src
+      - run: cp src/target/release/ciphey "ciphey-$(cat tmp/name)" && cp src/target/release/ciphey-mcp "ciphey-mcp-$(cat tmp/name)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ciphey
+          path: ciphey-*
+          retention-days: 3
+      # The rest needs the built program and what tmp/run.sh says
+      - run: mkdir -p out && bash tmp/run.sh "$PWD/ciphey-$(cat tmp/name)"
+        env:
+          CLONE: ${{ github.workspace }}/src
+          TMPD: ${{ github.workspace }}/tmp
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: out
+          path: out
+          retention-days: 3
