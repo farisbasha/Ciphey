@@ -19,7 +19,7 @@ jobs:
           path: src
           fetch-depth: 0
           persist-credentials: false
-      - run: git checkout -q "$(cat ../tmp/base)" && git apply ../tmp/current.patch
+      - run: git checkout -q "$(cat ../tmp/base)" && git apply --allow-empty ../tmp/current.patch
         working-directory: src
       - uses: actions/cache@v4
         with:
