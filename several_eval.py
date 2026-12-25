@@ -48,6 +48,9 @@ ARMS = {
     'master, 12 calls': (master, lambda m, t: separate(m, t, True)),
     'branch, list': (branch, lambda m, t: together(m, t, SET)),
     'branch, classic': (branch, lambda m, t: together(m, t, 'classic')),
+    'branch, substitution': (branch, lambda m, t: together(m, t, 'substitution')),
+    'branch, transposition': (branch, lambda m, t: together(m, t, 'transposition')),
+    'branch, base': (branch, lambda m, t: together(m, t, 'base')),
 }
 rows = []
 
@@ -78,6 +81,6 @@ for r in rows:
     t = total[r['arm']]
     t[0] += 1; t[1] += r['calls']; t[2] += r['chars']; t[3] += r['secs']
 for (arm, kind), c in table.items():
-    print(f"{arm:18} {kind:20} right {c['right']:4} clue {c['clue']:4} nothing {c['nothing']:4} wrong {c['wrong']:4}")
+    print(f"{arm:22} {kind:20} right {c['right']:4} clue {c['clue']:4} nothing {c['nothing']:4} wrong {c['wrong']:4}")
 for arm, (n, calls, chars, secs) in total.items():
-    print(f'{arm:18} calls {calls / n:.1f} characters {chars / n:.0f} seconds {secs / n:.2f}')
+    print(f'{arm:22} calls {calls / n:.1f} characters {chars / n:.0f} seconds {secs / n:.2f}')
