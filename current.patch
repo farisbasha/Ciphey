@@ -1,0 +1,9 @@
+diff --git a/README.md b/README.md
+index 6dc55346..85bcae9b 100644
+--- a/README.md
++++ b/README.md
+@@ -590,3 +590,4 @@ We use AI for 2 things:
+ ## License
+ 
+ MIT. See [LICENSE](LICENSE).
++
