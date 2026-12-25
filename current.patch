@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 6dc55346..75c682f1 100644
+index 6dc55346..5d0a0b88 100644
 --- a/README.md
 +++ b/README.md
 @@ -390,9 +390,9 @@ cargo install ciphey --features mcp --bin ciphey-mcp
@@ -43,7 +43,7 @@ index 6dc55346..75c682f1 100644
  }
  ```
  
-+To try several decoders, pass a list, such as `"decoder": ["vigenere", "beaufort", "affine"]`, or a tag from `list_decoders`, such as `"transposition"`, for all decoders with it (at most 40). They run at the same time, on the text as it is and from right to left (`try_reversed` turns that on or off), and their candidates come back as one list, the best first. Each has the `decoder` that gave it, and `input_reversed: true` if the text was turned round first. `no_candidates_from` names the decoders that gave nothing, and `failed` those that couldn't run, for example because the `key` isn't one of theirs. After 20 seconds the answer has what is done by then.
++To try several decoders, pass a list, such as `"decoder": ["vigenere", "beaufort", "affine"]`, or a tag from `list_decoders`, such as `"transposition"`, for all decoders with it (at most 40). They run at the same time, on the text as it is and from right to left (`try_reversed` turns that on or off), and their candidates come back as one list, the best first. Each has the `decoder` that gave it, and `input_reversed: true` if the text was turned round first. `no_candidates_from` names the decoders that gave nothing, and `failed` those that couldn't run, for example because the `key` isn't one of theirs. More decoders find more English by chance, so the search's rule against that applies too: letters that the Null cipher decoder picks out of a text, for example, need more evidence than when it runs alone. After 20 seconds the answer has what is done by then.
 +
  <a id="rejected-candidates"></a>If no candidate passes the check, the best ones come first, and each says how close it is. This is the first of the three that `{"decoder": "affine", "text": "zoybkgpeotgfyzeydtgtcewyzeomipywbsocugtczncpgngzk"}` gives, a text that was reversed first:
  
@@ -222,7 +222,7 @@ index bf90ba96..b3fb166e 100644
      def test_identify(self):
          guesses = ciphey.identify("5f4dcc3b5aa765d61d8327deb882cf99")["guesses"]
 diff --git a/src/agent/decode_with.rs b/src/agent/decode_with.rs
-index 86d84056..f2880f8f 100644
+index 86d84056..3f036cc8 100644
 --- a/src/agent/decode_with.rs
 +++ b/src/agent/decode_with.rs
 @@ -15,13 +15,24 @@
@@ -235,8 +235,9 @@ index 86d84056..f2880f8f 100644
  use super::english::Reading;
  use super::flags::{flags, Flag};
  use super::DetectionOutput;
+-use crate::decoders::freedom::log10_keys;
 +use crate::decoders::evidence::evidence;
- use crate::decoders::freedom::log10_keys;
++use crate::decoders::freedom::{log10_keys, outweighs_chance};
  use crate::decoders::porta_decoder;
 +use crate::detection::CheckerKind;
  use crate::{Candidate, CrackResult, Decoded, Decoder, HashCandidate};
@@ -358,7 +359,7 @@ index 86d84056..f2880f8f 100644
      pub detection: Option<DetectionOutput>,
      /// What the text contains that you should know before using it, as `decode` lists it:
      /// `instruction_to_model`, `secret`, `shell_command`, `url`, `ip_address`.
-@@ -162,47 +196,159 @@ pub struct CandidateOutput {
+@@ -162,47 +196,198 @@ pub struct CandidateOutput {
      pub flags: Vec<Flag>,
  }
  
@@ -367,7 +368,9 @@ index 86d84056..f2880f8f 100644
 +pub struct DecoderRun {
 +    /// The decoder's name.
 +    pub decoder: String,
-+    /// Whether it ran on the text turned round.
++    /// The text it ran on.
++    pub text: String,
++    /// Whether that is the caller's text turned round.
 +    pub input_reversed: bool,
 +    /// What it made of it, or why it couldn't run.
 +    pub result: Result<Decoded, String>,
@@ -389,6 +392,7 @@ index 86d84056..f2880f8f 100644
 +        let decoder = decoded.decoder.to_string();
 +        let mut output = Self::from_runs(vec![DecoderRun {
 +            decoder: decoder.clone(),
++            text: String::new(),
 +            input_reversed: false,
 +            result: Ok(decoded),
 +        }]);
@@ -403,6 +407,10 @@ index 86d84056..f2880f8f 100644
 +    /// One answer for several decoders, or one text read in both directions: every candidate of
 +    /// all `runs`, uncut, the best first, and each text only once.
 +    ///
++    /// With several runs there are more chances to find English where there is none, so a
++    /// plaintext also has to pass the search's rule for that: what a Null cipher picks out of any
++    /// text, for example, is only a rejected candidate then.
++    ///
 +    /// ```
 +    /// use ciphey::agent::{DecodeWithOutput, DecoderRun};
 +    /// use ciphey::{decode_with, DecodeOptions};
@@ -411,6 +419,7 @@ index 86d84056..f2880f8f 100644
 +    ///     let decoded = decode_with(decoder, "Uryyb jbeyq", &DecodeOptions::default());
 +    ///     DecoderRun {
 +    ///         decoder: decoder.to_string(),
++    ///         text: "Uryyb jbeyq".to_string(),
 +    ///         input_reversed: false,
 +    ///         result: decoded.map_err(|error| error.to_string()),
 +    ///     }
@@ -422,11 +431,15 @@ index 86d84056..f2880f8f 100644
 +    pub fn from_runs(runs: Vec<DecoderRun>) -> Self {
 +        // Every run is another chance for letters to look like English
 +        let log10_runs = (runs.len().max(1) as f64).log10();
++        let is_one_of_several = runs.len() > 1;
 +        let (mut candidates, mut hash_candidates) = (Vec::new(), Vec::new());
 +        let (mut failed, mut silent) = (Vec::new(), Vec::new());
 +        for run in runs {
 +            match run.result {
-+                Ok(decoded) => {
++                Ok(mut decoded) => {
++                    if is_one_of_several && !decoded.with_key {
++                        reject_chance_finds(&mut decoded, &run.text, run.input_reversed);
++                    }
 +                    if decoded.is_empty() {
 +                        silent.push(decoded.decoder.to_string());
 +                    }
@@ -477,6 +490,33 @@ index 86d84056..f2880f8f 100644
 +            no_candidates_from: silent,
 +            failed,
 +            hash_candidates,
++        }
++    }
++}
++
++/// Takes the detection from the candidates of `decoded` that chance explains, as the search does
++/// (see [`outweighs_chance`]). `text` is what the decoder ran on.
++fn reject_chance_finds(decoded: &mut Decoded, text: &str, input_reversed: bool) {
++    let step = |decoder: &'static str, text: &str, output: &str, key: Option<&String>| {
++        let mut step = CrackResult::new(&Decoder::default(), text.to_string());
++        step.decoder = decoder;
++        step.unencrypted_text = Some(vec![output.to_string()]);
++        step.key = key.cloned();
++        step
++    };
++    for candidate in &mut decoded.candidates {
++        let found = candidate.detection.as_ref();
++        if found.is_none_or(|found| found.checker != CheckerKind::English) {
++            continue;
++        }
++        let mut path = Vec::new();
++        if input_reversed {
++            path.push(step("Reverse", "", text, None));
++        }
++        let key = candidate.key.as_ref();
++        path.push(step(decoded.decoder, text, &candidate.text, key));
++        if !outweighs_chance(&path, &candidate.text) {
++            candidate.detection = None;
          }
      }
  }
@@ -543,7 +583,7 @@ index 86d84056..f2880f8f 100644
          let log10_keys = cracked_by.map_or(0.0, |decoder| {
              if let ("Porta", Some(key)) = (decoder, &candidate.key) {
                  return porta_decoder::log10_keys(key);
-@@ -212,7 +358,7 @@ impl CandidateOutput {
+@@ -212,7 +397,7 @@ impl CandidateOutput {
              step.key.clone_from(&candidate.key);
              log10_keys(&step)
          });
@@ -552,7 +592,7 @@ index 86d84056..f2880f8f 100644
          Self {
              is_plaintext: candidate.is_plaintext(),
              score: reading.score,
-@@ -223,7 +369,107 @@ impl CandidateOutput {
+@@ -223,7 +408,121 @@ impl CandidateOutput {
              flags: flags(&candidate.text),
              text: candidate.text,
              truncated: false,
@@ -581,6 +621,7 @@ index 86d84056..f2880f8f 100644
 +        let runs = decoders.iter().flat_map(|decoder| {
 +            inputs.iter().map(|&(input_reversed, text)| DecoderRun {
 +                decoder: decoder.to_string(),
++                text: text.to_string(),
 +                input_reversed,
 +                result: decode_with(decoder, text, options).map_err(|error| error.to_string()),
 +            })
@@ -637,6 +678,19 @@ index 86d84056..f2880f8f 100644
 +            output.failed[0].error.contains("whole number"),
 +            "{output:?}"
 +        );
++    }
++
++    #[test]
++    fn what_chance_explains_is_no_plaintext_of_several_decoders() {
++        // Letters that a Null cipher picks out of words that hide nothing
++        let text = "yes these ideas evoke the ironic new temporary alarm reports";
++        let options = DecodeOptions::default();
++        let alone = run(&["null_cipher"], text, &options, false);
++        assert_eq!(alone.status, DecodeWithStatus::PlaintextFound, "{alone:?}");
++        let output = run(&["null_cipher", "base64"], text, &options, false);
++        assert_eq!(output.status, DecodeWithStatus::NoPlaintext);
++        assert_eq!(output.candidates[0].text, "YTIETINTAR", "{output:?}");
++        assert_eq!(output.candidates[0].detection, None);
 +    }
 +
 +    #[test]
@@ -697,10 +751,10 @@ index f709caec..85bc4e96 100644
  use rmcp::model::{ExtensionCapabilities, MetaObject, Resource, ResourceContents};
  use serde_json::{json, Value};
 diff --git a/src/bin/ciphey-mcp/decode_with.rs b/src/bin/ciphey-mcp/decode_with.rs
-index cca56bf0..7d61fe95 100644
+index cca56bf0..367c5dc3 100644
 --- a/src/bin/ciphey-mcp/decode_with.rs
 +++ b/src/bin/ciphey-mcp/decode_with.rs
-@@ -1,61 +1,106 @@
+@@ -1,61 +1,109 @@
 -//! The `list_decoders` and `decode_with` tools: list the decoders, and run one of them,
 -//! chosen by name, with [`ciphey::list_decoders`] and [`ciphey::decode_with`].
 +//! The `decode_with` tool: runs the decoders that the caller chose by name, all in one call, with
@@ -710,7 +764,9 @@ index cca56bf0..7d61fe95 100644
 +use std::sync::mpsc;
 +use std::time::{Duration, Instant};
 +
-+use ciphey::agent::{CandidateOutput, DecodeWithOutput, DecodeWithStatus, DecoderRun};
++use ciphey::agent::{
++    CandidateOutput, DecodeWithOutput, DecodeWithStatus, DecoderRun, FailedDecoder,
++};
  use ciphey::graph_svg::DecodeGraph;
 -use ciphey::DecodeOptions;
 +use ciphey::{DecodeOptions, Decoded};
@@ -776,7 +832,7 @@ index cca56bf0..7d61fe95 100644
 -    /// whose plaintext isn't English.
 +    /// Also run them on the text from right to left. Default: true for several decoders.
 +    pub try_reversed: Option<bool>,
-+    /// A regex or crib that the plaintext has to match, such as `flag\{`.
++    /// A regex or crib that the plaintext has to match, such as `flag\{`. Common words match junk.
      #[schemars(length(max = MAX_REGEX_CHARS))]
      pub regex: Option<String>,
 -    /// The steps that led to `text`, oldest first, when you decode one layer at a time. The
@@ -814,6 +870,7 @@ index cca56bf0..7d61fe95 100644
 +    let list = match &value {
 +        Value::String(text) => match serde_json::from_str(text) {
 +            Ok(Value::Array(names)) => names,
++            Ok(Value::String(name)) => vec![Value::String(name)],
 +            _ if ciphey::decoder_info(text).is_some() => vec![value],
 +            _ => text.split(',').map(Value::from).collect(),
 +        },
@@ -833,7 +890,7 @@ index cca56bf0..7d61fe95 100644
  /// Reads an optional key given as a string or, as models often send a Caesar shift, as a
  /// number (`13`).
  pub fn string_or_number<'de, D: Deserializer<'de>>(
-@@ -72,107 +117,239 @@ pub fn string_or_number<'de, D: Deserializer<'de>>(
+@@ -72,107 +120,261 @@ pub fn string_or_number<'de, D: Deserializer<'de>>(
  }
  
  impl DecodeWithParams {
@@ -858,7 +915,7 @@ index cca56bf0..7d61fe95 100644
 -        };
 +        // Clients often send "" for an optional argument they don't use.
 +        let key = self.key.filter(|key| !key.is_empty());
-+        let decoders = find_decoders(&self.decoder, key.is_some())?;
++        let (decoders, left_out) = find_decoders(&self.decoder, key.is_some())?;
          if self.text.is_empty() {
              return Err("`text` is empty: pass the text to decode".to_string());
          }
@@ -888,6 +945,7 @@ index cca56bf0..7d61fe95 100644
 -            decoder: info.function.to_string(),
 +            try_reversed: self.try_reversed.unwrap_or(decoders.len() > 1),
 +            decoders,
++            left_out,
              text: self.text,
              key,
              regex: check_regex(self.regex)?,
@@ -906,29 +964,37 @@ index cca56bf0..7d61fe95 100644
 -        .filter(|info| wanted(info))
 -        .map(|info| info.function)
 -        .collect();
-+/// The ids of the decoders that `names` stand for: ids, names, aliases and tags. If there is a
-+/// key, only those that take one.
-+fn find_decoders(names: &[String], has_key: bool) -> Result<Vec<String>, String> {
++/// The ids of the decoders that `names` stand for (ids, names, aliases and tags), and the names
++/// that can't run: those that no decoder has and, if there is a key, decoders that take none. If
++/// that is all of them, the first one's error.
++fn find_decoders(
++    names: &[String],
++    has_key: bool,
++) -> Result<(Vec<String>, Vec<FailedDecoder>), String> {
 +    let mut ids: Vec<&'static str> = Vec::new();
-+    let mut keyless = None;
-+    for name in names {
-+        let name = name.trim();
-+        if name.is_empty() {
-+            continue;
-+        }
++    let mut left_out = Vec::new();
++    let names = names.iter().map(|name| name.trim());
++    for name in names.filter(|name| !name.is_empty()) {
 +        check_length("decoder", name, MAX_DECODER_NAME_CHARS)?;
-+        let found: Vec<&ciphey::DecoderInfo> = match ciphey::decoder_info(name) {
++        let one = ciphey::decoder_info(name);
++        let found: Vec<&ciphey::DecoderInfo> = match one {
 +            Some(info) => vec![info],
 +            None => tagged(name).collect(),
 +        };
-+        if found.is_empty() {
-+            return Err(unknown_decoder(name));
++        let usable = found.iter().filter(|info| !has_key || info.accepts_key());
++        let usable: Vec<&str> = usable.map(|info| info.function).collect();
++        if usable.is_empty() {
++            left_out.push(FailedDecoder {
++                decoder: name.to_string(),
++                error: match found.first() {
++                    Some(info) => takes_no_key(info),
++                    None => unknown_decoder(name),
++                },
++            });
 +        }
-+        for info in found {
-+            if has_key && !info.accepts_key() {
-+                keyless = Some(info);
-+            } else if !ids.contains(&info.function) {
-+                ids.push(info.function);
++        for id in usable {
++            if !ids.contains(&id) {
++                ids.push(id);
 +            }
 +        }
 +    }
@@ -939,16 +1005,24 @@ index cca56bf0..7d61fe95 100644
 +            ids.len()
 +        ));
 +    }
-+    match keyless {
-+        _ if !ids.is_empty() => Ok(ids.into_iter().map(str::to_string).collect()),
-+        Some(info) => Err(format!(
-+            "{} doesn't take a key: leave `key` out to decode or crack the text. These decoders \
-+             take one: {}",
-+            info.name,
-+            ids_of(ciphey::list_decoders().iter().filter(|i| i.accepts_key()))
-+        )),
-+        None => Err("`decoder` is empty: pass a decoder, such as `base64` or `caesar`".to_string()),
++    if !ids.is_empty() {
++        return Ok((ids.into_iter().map(str::to_string).collect(), left_out));
 +    }
++    Err(match left_out.into_iter().next() {
++        Some(failed) => failed.error,
++        None => "`decoder` is empty: pass a decoder, such as `base64` or `caesar`".to_string(),
++    })
++}
++
++/// The error for a key passed to `info`, which takes none.
++fn takes_no_key(info: &ciphey::DecoderInfo) -> String {
++    let keyed = ciphey::list_decoders().iter().filter(|i| i.accepts_key());
++    format!(
++        "{} doesn't take a key: leave `key` out to decode or crack the text. These decoders take \
++         one: {}",
++        info.name,
++        ids_of(keyed)
++    )
 +}
 +
 +/// The error for a `name` that no decoder has, with those that it may stand for.
@@ -979,6 +1053,8 @@ index cca56bf0..7d61fe95 100644
 -    pub decoder: String,
 +    /// The ids of the decoders, as [`ciphey::decode_with`] takes them.
 +    pub decoders: Vec<String>,
++    /// What the caller asked for as well, but can't run.
++    pub left_out: Vec<FailedDecoder>,
      /// The text to decode.
      pub text: String,
      /// Decrypt with this key instead of cracking.
@@ -996,16 +1072,16 @@ index cca56bf0..7d61fe95 100644
      pub graph: Option<DecodeGraph>,
 +    /// Whether to draw it even if no check accepted anything.
 +    pub draws_rejected: bool,
-+}
-+
+ }
+ 
+-/// Runs the decoder `request` asks for. Called in a worker, which has put `request.regex`
 +impl DecodeWithRequest {
 +    /// Whether it runs more than one decoder, and so takes as much time and memory as a search.
 +    pub fn runs_several(&self) -> bool {
 +        self.decoders.len() > 1
 +    }
- }
- 
--/// Runs the decoder `request` asks for. Called in a worker, which has put `request.regex`
++}
++
 +/// Runs the decoders `request` asks for. Called in a worker, which has put `request.regex`
  /// in the library's config. Returns the graph with the new step as well, if there is one.
  pub fn run(request: DecodeWithRequest) -> Result<(DecodeWithOutput, Option<DecodeGraph>), String> {
@@ -1024,6 +1100,7 @@ index cca56bf0..7d61fe95 100644
 -    let graph = request.graph.filter(|_| !output.candidates.is_empty());
 -    let graph = graph.map(|mut graph| {
 -        graph::add_candidates(&mut graph, &output);
++    output.failed.extend(request.left_out);
 +    let found = output.status == DecodeWithStatus::PlaintextFound;
 +    if found {
 +        output.no_candidates_from.clear();
@@ -1075,6 +1152,7 @@ index cca56bf0..7d61fe95 100644
 +    if let [(decoder, input_reversed, text)] = jobs[..] {
 +        return vec![DecoderRun {
 +            decoder: decoder.clone(),
++            text: text.clone(),
 +            input_reversed,
 +            result: decode(decoder, text, &options),
 +        }];
@@ -1102,8 +1180,9 @@ index cca56bf0..7d61fe95 100644
 +            .to_string()
 +    };
 +    let runs = jobs.iter().zip(results);
-+    runs.map(|((decoder, input_reversed, _), result)| DecoderRun {
++    runs.map(|((decoder, input_reversed, text), result)| DecoderRun {
 +        decoder: named(decoder),
++        text: text.to_string(),
 +        input_reversed: *input_reversed,
 +        result: result.unwrap_or_else(|| {
 +            Err(format!(
@@ -1129,7 +1208,7 @@ index cca56bf0..7d61fe95 100644
          let mut used = 0;
          let cut = candidate.text.char_indices().find_map(|(index, c)| {
              used += json_chars(c);
-@@ -208,14 +385,32 @@ fn json_chars(c: char) -> usize {
+@@ -208,14 +410,32 @@ fn json_chars(c: char) -> usize {
      }
  }
  
@@ -1164,7 +1243,7 @@ index cca56bf0..7d61fe95 100644
              text: text.to_string(),
              ..DecodeWithParams::default()
          }
-@@ -232,6 +427,8 @@ mod tests {
+@@ -232,6 +452,8 @@ mod tests {
          CandidateOutput {
              text: text.to_string(),
              truncated: false,
@@ -1173,17 +1252,18 @@ index cca56bf0..7d61fe95 100644
              key: None,
              is_plaintext: false,
              score: None,
-@@ -260,18 +457,66 @@ mod tests {
+@@ -260,18 +482,83 @@ mod tests {
              ("Single-byte XOR", "xor_single_byte"),
          ] {
              let request = params(name, "aGk=").into_request().unwrap();
 -            assert_eq!(request.decoder, id, "{name}");
 +            assert_eq!(request.decoders, [id], "{name}");
 +            assert!(!request.try_reversed);
-+        }
-+    }
-+
-+    #[test]
+         }
+     }
+ 
+     #[test]
+-    fn into_request_rejects_unknown_decoders_and_lists_the_ids() {
 +    fn into_request_finds_several_decoders() {
 +        let request = |decoder: Value| {
 +            let params = json!({ "decoder": decoder, "text": "x" });
@@ -1196,13 +1276,16 @@ index cca56bf0..7d61fe95 100644
 +            list.clone(),
 +            json!(list.to_string()),
 +            json!("vigenere, beaufort"),
++            json!("vigenere, beaufort, gronsfeld"),
 +        ] {
 +            let request = request(decoder);
 +            assert_eq!(request.decoders, ["vigenere", "beaufort"]);
 +            assert!(request.try_reversed);
-         }
++        }
 +
-+        // A tag stands for its decoders. `polybius` is an alias too, which goes first
++        assert_eq!(request(json!("\"base64\"")).decoders, ["base64"]);
++
++        // A tag stands for its decoders
 +        let request = request(json!(["base64", "transposition"]));
 +        assert_eq!(request.decoders[0], "base64");
 +        for id in ["railfence", "columnar_transposition", "skip"] {
@@ -1215,6 +1298,20 @@ index cca56bf0..7d61fe95 100644
 +        let keyed = with_key("transposition", "x", "3").into_request().unwrap();
 +        assert_eq!(keyed.decoders, ["railfence"]);
 +
++        assert!(keyed.left_out.is_empty(), "{:?}", keyed.left_out);
++
++        // One that can't run doesn't stop the others
++        let some = DecodeWithParams {
++            decoder: ["base64", "caesar", "gronsfeld"].map(str::to_string).into(),
++            ..with_key("", "x", "3")
++        };
++        let some = some.into_request().unwrap();
++        assert_eq!(some.decoders, ["caesar"]);
++        assert_eq!(some.left_out.len(), 2);
++        assert!(some.left_out[0].error.contains("doesn't take a key"));
++        assert!(some.left_out[1].error.contains("no decoder is called"));
++        assert_eq!(run(some).unwrap().0.failed.len(), 2);
++
 +        let error = params("decoder", "x").into_request().unwrap_err();
 +        assert!(error.contains("the limit is 40"), "{error}");
 +        let error = serde_json::from_value::<DecodeWithParams>(json!({
@@ -1223,10 +1320,9 @@ index cca56bf0..7d61fe95 100644
 +        }))
 +        .unwrap_err();
 +        assert!(error.to_string().contains("or a list of names"), "{error}");
-     }
- 
-     #[test]
--    fn into_request_rejects_unknown_decoders_and_lists_the_ids() {
++    }
++
++    #[test]
 +    fn into_request_rejects_unknown_decoders_and_names_similar_ones() {
          let error = params("rot1300", "hi").into_request().unwrap_err();
          assert!(
@@ -1243,7 +1339,7 @@ index cca56bf0..7d61fe95 100644
  
          let error = params("  ", "hi").into_request().unwrap_err();
          assert!(error.contains("`decoder` is empty"), "{error}");
-@@ -354,7 +599,7 @@ mod tests {
+@@ -354,7 +641,7 @@ mod tests {
      #[test]
      fn cracks_ciphers_and_decodes_encodings() {
          let output = decode(params("rot13", "Uryyb jbeyq"));
@@ -1252,7 +1348,7 @@ index cca56bf0..7d61fe95 100644
          assert_eq!(output.status, DecodeWithStatus::PlaintextFound);
          assert_eq!(output.total_candidates, 1);
          let plaintext = &output.candidates[0];
-@@ -415,7 +660,12 @@ mod tests {
+@@ -415,7 +702,12 @@ mod tests {
          let output = decode(params("caesar", "xqzjv kplmw"));
          assert_eq!(output.status, DecodeWithStatus::NoPlaintext);
          assert_eq!(output.total_candidates, 25);
@@ -1266,7 +1362,7 @@ index cca56bf0..7d61fe95 100644
          assert!(output
              .candidates
              .iter()
-@@ -427,9 +677,57 @@ mod tests {
+@@ -427,9 +719,57 @@ mod tests {
      }
  
      #[test]
@@ -1326,7 +1422,7 @@ index cca56bf0..7d61fe95 100644
                  { "text": "VXJ5eWIgamJleXE=" },
                  { "decoder": "b64", "text": "Uryyb jbeyq" },
              ]);
-@@ -440,18 +738,50 @@ mod tests {
+@@ -440,18 +780,50 @@ mod tests {
              };
              params.into_request().unwrap()
          };
@@ -1386,7 +1482,7 @@ index cca56bf0..7d61fe95 100644
      }
  
      #[test]
-@@ -473,20 +803,31 @@ mod tests {
+@@ -473,20 +845,31 @@ mod tests {
      #[test]
      fn limit_candidates_keeps_whole_candidates_under_the_limits() {
          let half = "a".repeat(MAX_OUTPUT_CHARS / 2);
@@ -1422,7 +1518,7 @@ index cca56bf0..7d61fe95 100644
  
          assert_eq!(kept.len(), 2);
          assert!(!kept[0].truncated);
-@@ -495,7 +836,7 @@ mod tests {
+@@ -495,7 +878,7 @@ mod tests {
          let chars: usize = kept.iter().map(|c| c.text.chars().count()).sum();
          assert_eq!(chars, MAX_OUTPUT_CHARS);
  
@@ -1431,7 +1527,7 @@ index cca56bf0..7d61fe95 100644
          assert_eq!(huge[0].text.len(), MAX_OUTPUT_CHARS);
          assert!(huge[0].truncated);
      }
-@@ -504,7 +845,7 @@ mod tests {
+@@ -504,7 +887,7 @@ mod tests {
      fn limit_candidates_counts_characters_as_json_writes_them() {
          // Binary decodings are full of control characters, which JSON writes as `\u0001`.
          let binary = "\u{1}".repeat(20_000);
@@ -1440,7 +1536,7 @@ index cca56bf0..7d61fe95 100644
  
          assert_eq!(kept.len(), 1);
          assert!(kept[0].truncated);
-@@ -535,7 +876,10 @@ mod tests {
+@@ -535,7 +918,10 @@ mod tests {
              .cycle()
              .take(1_000)
              .collect();
@@ -1452,7 +1548,7 @@ index cca56bf0..7d61fe95 100644
          assert_eq!(output.total_candidates, 93);
          let (last, whole) = output.candidates.split_last().unwrap();
          assert!(whole.len() > 60, "{}", whole.len());
-@@ -548,29 +892,4 @@ mod tests {
+@@ -548,29 +934,4 @@ mod tests {
              "{chars}"
          );
      }
@@ -1860,7 +1956,7 @@ index d591698a..a42e08d6 100644
    send({ method: "ui/notifications/initialized" });
    new ResizeObserver(() => {
 diff --git a/src/bin/ciphey-mcp/graph.rs b/src/bin/ciphey-mcp/graph.rs
-index cf25de41..8ec8d7d8 100644
+index cf25de41..a24f0be6 100644
 --- a/src/bin/ciphey-mcp/graph.rs
 +++ b/src/bin/ciphey-mcp/graph.rs
 @@ -1,11 +1,16 @@
@@ -2097,7 +2193,7 @@ index cf25de41..8ec8d7d8 100644
          graph
      }
  
-@@ -522,28 +594,75 @@ mod tests {
+@@ -522,28 +594,76 @@ mod tests {
      }
  
      #[test]
@@ -2109,6 +2205,7 @@ index cf25de41..8ec8d7d8 100644
 +
 +        let runs = ["base64", "atbash"].map(|decoder| DecoderRun {
 +            decoder: decoder.to_string(),
++            text: "svool gsviv".to_string(),
 +            input_reversed: true,
 +            result: Ok(decode_with(decoder, "svool gsviv", &DecodeOptions::default()).unwrap()),
 +        });
@@ -2185,7 +2282,7 @@ index cf25de41..8ec8d7d8 100644
                  "annotations": { "audience": ["user"] },
              })
          );
-@@ -553,10 +672,25 @@ mod tests {
+@@ -553,10 +673,25 @@ mod tests {
      fn answers_without_a_picture_are_one_block() {
          let answer = Answer {
              output: json!({ "status": "not_found" }),
@@ -2349,7 +2446,7 @@ index 00000000..e63964f5
 +    }
 +}
 diff --git a/src/bin/ciphey-mcp/server.rs b/src/bin/ciphey-mcp/server.rs
-index cb8997a6..b58dc6f4 100644
+index cb8997a6..7292f27f 100644
 --- a/src/bin/ciphey-mcp/server.rs
 +++ b/src/bin/ciphey-mcp/server.rs
 @@ -5,7 +5,7 @@
@@ -2971,12 +3068,13 @@ index cb8997a6..b58dc6f4 100644
              text: "Uryyb".to_string(),
              key: Some("13".to_string()),
              regex: Some(String::new()),
-@@ -917,17 +872,20 @@ mod tests {
+@@ -917,17 +872,21 @@ mod tests {
          assert_eq!(
              runner.jobs(),
              vec![Job::DecodeWith(DecodeWithRequest {
 -                decoder: "caesar".to_string(),
 +                decoders: vec!["caesar".to_string()],
++                left_out: Vec::new(),
                  text: "Uryyb".to_string(),
                  key: Some("13".to_string()),
 +                try_reversed: false,
@@ -2994,7 +3092,7 @@ index cb8997a6..b58dc6f4 100644
              text: "Uryyb".to_string(),
              ..DecodeWithParams::default()
          };
-@@ -972,52 +930,13 @@ mod tests {
+@@ -972,52 +931,13 @@ mod tests {
          );
      }
  
@@ -3048,7 +3146,7 @@ index cb8997a6..b58dc6f4 100644
      /// The input schema of the tool called `name`.
      fn input_schema(name: &str) -> Value {
          let tool = tools().into_iter().find(|tool| tool.name == name).unwrap();
-@@ -1081,22 +1000,50 @@ mod tests {
+@@ -1081,22 +1001,50 @@ mod tests {
          assert_eq!(schema["required"], json!(["decoder", "text"]));
          let properties = &schema["properties"];
          assert_eq!(properties["text"]["maxLength"], json!(MAX_INPUT_CHARS));
@@ -3103,7 +3201,7 @@ index cb8997a6..b58dc6f4 100644
      }
  
      #[test]
-@@ -1113,7 +1060,7 @@ mod tests {
+@@ -1113,7 +1061,7 @@ mod tests {
          );
          assert_eq!(
              properties["sensitivity"]["enum"],
@@ -3738,7 +3836,7 @@ index 26eb69d1..ca75e0e0 100644
              phantom: std::marker::PhantomData,
          }
 diff --git a/tests/mcp_stdio.rs b/tests/mcp_stdio.rs
-index 17f2e5a6..3bfb7282 100644
+index 17f2e5a6..5b3acbf5 100644
 --- a/tests/mcp_stdio.rs
 +++ b/tests/mcp_stdio.rs
 @@ -214,12 +214,10 @@ fn initialize_list_tools_and_decode() {
@@ -4043,12 +4141,13 @@ index 17f2e5a6..3bfb7282 100644
      assert_eq!(last["truncated"], true);
      // Counted as JSON writes the text: some rotations contain `"` and `\`, which take two
      // characters each. The text is ASCII, so this counts bytes.
-@@ -886,10 +932,14 @@ fn worker_stops_a_call_at_its_time_limit() {
+@@ -886,10 +932,15 @@ fn worker_stops_a_call_at_its_time_limit() {
      let request = json!({
          "job": {
              "tool": "decode_with",
 -            "decoder": "railfence",
 +            "decoders": ["railfence"],
++            "left_out": [],
              "text": random_looking_text(65_536),
              "key": null,
 +            "try_reversed": false,
@@ -4059,7 +4158,7 @@ index 17f2e5a6..3bfb7282 100644
          },
          "max_memory_bytes": 1u64 << 30,
          "time_limit_ms": 200,
-@@ -921,7 +971,7 @@ fn worker_stops_when_over_its_memory_budget() {
+@@ -921,7 +972,7 @@ fn worker_stops_when_over_its_memory_budget() {
              "tool": "decode",
              "text": random_looking_text(512),
              "timeout_secs": 20,
@@ -4068,7 +4167,7 @@ index 17f2e5a6..3bfb7282 100644
              "regex": "^impossible crib [0-9]{40}$",
          },
          "max_memory_bytes": 1,
-@@ -971,7 +1021,7 @@ fn worker_exits_when_the_server_goes_away() {
+@@ -971,7 +1022,7 @@ fn worker_exits_when_the_server_goes_away() {
              "tool": "decode",
              "text": random_looking_text(512),
              "timeout_secs": 30,
